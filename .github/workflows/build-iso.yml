@@ -1,0 +1,157 @@
+name: Build Ar's Pc Live ISO
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write build script
+        run: |
+          cat > build.sh <<'END_OF_BUILD'
+          #!/bin/bash
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          REPO=$PWD
+          W=${WORKDIR:-/tmp/live}
+          R=$W/root
+          I=$W/image
+          M=http://archive.ubuntu.com/ubuntu
+          
+          apt-get update
+          apt-get install -y debootstrap squashfs-tools xorriso grub-common grub2-common grub-pc-bin grub-efi-amd64-bin mtools
+          mkdir -p $R $I/casper $I/boot/grub $I/.disk
+          debootstrap --arch=amd64 noble $R $M
+          
+          cat > $R/etc/apt/sources.list <<EOT
+          deb $M noble main restricted universe multiverse
+          deb $M noble-updates main restricted universe multiverse
+          deb $M noble-security main restricted universe multiverse
+          EOT
+          cp /etc/resolv.conf $R/etc/resolv.conf
+          trap 'umount -R $R/dev $R/proc $R/sys 2>/dev/null || true' EXIT
+          mount --rbind /dev $R/dev; mount --make-rslave $R/dev
+          mount -t proc proc $R/proc
+          mount -t sysfs sys $R/sys
+          printf '#!/bin/sh\nexit 101\n' > $R/usr/sbin/policy-rc.d
+          chmod +x $R/usr/sbin/policy-rc.d
+          [ -f $REPO/wallpaper.jpg ] && cp $REPO/wallpaper.jpg $R/usr/share/live-wallpaper.jpg
+          
+          cat > $R/tmp/setup.sh <<'CHROOT'
+          #!/bin/bash
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive HOME=/root LC_ALL=C
+          
+          # লাইভ সেশনের ইউজার ও পিসির নাম (initramfs বানানোর আগে)
+          cat > /etc/casper.conf <<'EOT'
+          export USERNAME="ar_abdullah1998"
+          export USERFULLNAME="@ar_abdullah1998"
+          export HOST="ars-pc"
+          export BUILD_SYSTEM="Ubuntu"
+          export FLAVOUR="Ubuntu"
+          EOT
+          echo "PRETTY_HOSTNAME=\"Ar's Pc\"" > /etc/machine-info
+          
+          echo 'Dpkg::Options { "--force-confdef"; "--force-confold"; };' > /etc/apt/apt.conf.d/90keepconf
+          apt-get update
+          apt-get -y upgrade
+          apt-get install -y linux-generic casper locales sudo curl ca-certificates \
+            ubuntu-session gdm3 gnome-shell gnome-shell-extension-ubuntu-dock gnome-control-center \
+            gnome-terminal nautilus gnome-text-editor gnome-tweaks gnome-shell-extension-manager \
+            yaru-theme-gtk yaru-theme-icon yaru-theme-gnome-shell yaru-theme-sound ubuntu-settings \
+            network-manager network-manager-gnome usbmuxd \
+            bluez gnome-bluetooth-sendto pipewire-audio libspa-0.2-bluetooth pavucontrol \
+            vlc i965-va-driver gstreamer1.0-libav gstreamer1.0-plugins-ugly \
+            fonts-noto-core fonts-noto-color-emoji
+          locale-gen en_US.UTF-8
+          update-locale LANG=en_US.UTF-8
+          
+          # LAN ও USB tethering NetworkManager সামলাবে
+          mkdir -p /etc/netplan /etc/NetworkManager/conf.d
+          printf 'network:\n  version: 2\n  renderer: NetworkManager\n' > /etc/netplan/01-network-manager-all.yaml
+          chmod 600 /etc/netplan/01-network-manager-all.yaml
+          touch /etc/NetworkManager/conf.d/10-globally-managed-devices.conf
+          
+          if [ "${SKIP_BROWSERS:-0}" != 1 ]; then
+            curl -fL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            apt-get install -y /tmp/chrome.deb
+            curl -fsSLo /usr/share/keyrings/brave-browser-archive-keyring.gpg https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+            curl -fsSLo /etc/apt/sources.list.d/brave-browser-release.sources https://brave-browser-apt-release.s3.brave.com/brave-browser.sources
+            apt-get update
+            apt-get install -y brave-browser
+            cat > /usr/share/applications/ai-assistant.desktop <<'EOT'
+          [Desktop Entry]
+          Type=Application
+          Name=AI Assistant
+          Exec=brave-browser --app=https://claude.ai
+          Icon=brave-browser
+          Categories=Network;
+          EOT
+          fi
+          
+          cat > /usr/share/glib-2.0/schemas/99_live-os.gschema.override <<'EOT'
+          [org.gnome.desktop.interface]
+          enable-animations=true
+          color-scheme='prefer-dark'
+          gtk-theme='Yaru-blue-dark'
+          icon-theme='Yaru-blue'
+          
+          [org.gnome.shell]
+          favorite-apps=['google-chrome.desktop','brave-browser.desktop','org.gnome.Nautilus.desktop','ai-assistant.desktop','org.gnome.Settings.desktop']
+          
+          [org.gnome.shell.extensions.dash-to-dock]
+          dock-position='BOTTOM'
+          extend-height=false
+          dash-max-icon-size=48
+          click-action='minimize'
+          EOT
+          if [ -f /usr/share/live-wallpaper.jpg ]; then
+            cat >> /usr/share/glib-2.0/schemas/99_live-os.gschema.override <<'EOT'
+          
+          [org.gnome.desktop.background]
+          picture-uri='file:///usr/share/live-wallpaper.jpg'
+          picture-uri-dark='file:///usr/share/live-wallpaper.jpg'
+          EOT
+          fi
+          # Ubuntu সেশনের ডিফল্টের ওপরে বসাতে :ubuntu কপি
+          F=/usr/share/glib-2.0/schemas/99_live-os.gschema.override
+          sed 's/^\[\(.*\)\]$/[\1:ubuntu]/' $F > /tmp/ubuntu.override
+          { echo; cat /tmp/ubuntu.override; } >> $F
+          glib-compile-schemas /usr/share/glib-2.0/schemas/
+          
+          update-initramfs -u
+          apt-get clean
+          rm -rf /tmp/* /var/lib/apt/lists/*
+          truncate -s 0 /etc/machine-id
+          CHROOT
+          chroot $R env SKIP_BROWSERS=${SKIP_BROWSERS:-0} bash /tmp/setup.sh
+          
+          rm $R/usr/sbin/policy-rc.d
+          ln -sf ../run/systemd/resolve/stub-resolv.conf $R/etc/resolv.conf
+          umount -R $R/dev $R/proc $R/sys
+          
+          cp "$(ls $R/boot/vmlinuz-* | sort -V | tail -1)" $I/casper/vmlinuz
+          cp "$(ls $R/boot/initrd.img-* | sort -V | tail -1)" $I/casper/initrd
+          mksquashfs $R $I/casper/filesystem.squashfs -comp ${COMP:-xz} -noappend
+          echo "Ar's Pc Live (Ubuntu 24.04)" > $I/.disk/info
+          cat > $I/boot/grub/grub.cfg <<'EOT'
+          set timeout=5
+          menuentry "Ar's Pc Live" {
+            linux /casper/vmlinuz boot=casper persistent ignore_uuid quiet splash ---
+            initrd /casper/initrd
+          }
+          menuentry "Ar's Pc Live (safe graphics)" {
+            linux /casper/vmlinuz boot=casper persistent ignore_uuid nomodeset ---
+            initrd /casper/initrd
+          }
+          EOT
+          grub-mkrescue -o $REPO/ars-pc-live.iso $I -iso-level 3 -volid ARSPC
+          ls -lh $REPO/ars-pc-live.iso
+          END_OF_BUILD
+      - name: Build ISO
+        run: sudo bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ars-pc-live-iso
+          path: ars-pc-live.iso
+          compression-level: 0
